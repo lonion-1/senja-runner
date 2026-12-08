@@ -1,0 +1,73 @@
+# senja-runner — Hunt
+# Repo publik ini HANYA menjalankan workflow. Tidak ada crawler / toml / hasil di sini.
+# Semua isi ada di repo private senja-vault, di-checkout pakai secret VAULT_TOKEN.
+# Menit Actions di repo publik gratis tanpa batas; repo private tidak menjalankan workflow.
+name: Hunt
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target override (kosong = pakai domain di hunt.toml repo private)"
+        required: false
+        default: ""
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    env:
+      VAULT_REPO: lonion-1/senja-vault
+    steps:
+      - name: Checkout runner (publik, hanya workflow)
+        uses: actions/checkout@v4
+
+      - name: Checkout vault (private, isi semua)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.VAULT_REPO }}
+          token: ${{ secrets.VAULT_TOKEN }}
+          path: vault
+          persist-credentials: false
+
+      - name: Cache tools + templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/tools-cache
+            ~/.local/nuclei-templates
+          key: senja-tools-v1-${{ hashFiles('vault/tools/manifest.txt') }}
+          restore-keys: |
+            senja-tools-v1-
+
+      - name: Install tools (hanya kalau cache miss)
+        run: |
+          if [ ! -x "$HOME/tools-cache/bin/subfinder" ] || [ ! -x "$HOME/tools-cache/bin/httpx" ] || [ ! -x "$HOME/tools-cache/bin/nuclei" ]; then
+            bash vault/tools/install.sh --dest "$HOME/tools-cache"
+          else
+            echo "tools dari cache, skip download"
+            "$HOME/tools-cache/bin/subfinder" -version 2>&1 | head -2
+            "$HOME/tools-cache/bin/httpx" -version 2>&1 | head -2
+            "$HOME/tools-cache/bin/nuclei" -version 2>&1 | head -3
+          fi
+
+      - name: Jalankan 3 crawler (rate-limit dari hunt.toml)
+        run: |
+          python3 vault/crawlers/run_all.py \
+            --toml vault/hunt.toml \
+            --target "${{ inputs.target }}" \
+            --bin-dir "$HOME/tools-cache/bin" \
+            --out-dir vault/results
+
+      - name: Push hasil balik ke vault (private)
+        # Hasil TIDAK disimpan di repo publik ini, tidak di-upload sebagai artifact.
+        run: |
+          cd vault
+          git config user.name "senja-runner"
+          git config user.email "runner@local"
+          git add results
+          git diff --cached --quiet && echo "tidak ada hasil baru" && exit 0
+          git commit -m "Hasil: ${{ inputs.target }} ($(date -u +%F))"
+          git push "https://x-access-token:${{ secrets.VAULT_TOKEN }}@github.com/${{ env.VAULT_REPO }}.git" HEAD:main
