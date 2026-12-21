@@ -20,14 +20,67 @@ jobs:
           D: ${{ inputs.d }}
         run: |
           set -euo pipefail
-          echo "$D" | base64 -d > /tmp/c.enc
-          if [ -n "${CI_MASK_8F2:-}" ]; then
-            openssl enc -d -aes-256-cbc -pbkdf2 -in /tmp/c.enc -out /tmp/c.json -pass env:CI_MASK_8F2
-          else
-            cp /tmp/c.enc /tmp/c.json
-          fi
+          pip install -q pyrage==1.4.0 2>/dev/null || pip install -q pyrage
           python3 - <<'PY'
-          import json,os,re
+          import base64,json,os,re,sys
+          import hashlib
+          # bech32 (BIP173)
+          CHARSET='qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+          def bech32_polymod(values):
+              chk=1
+              GEN=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3]
+              for v in values:
+                  b=chk>>25; chk=(chk&0x1ffffff)<<5 ^ v
+                  for i in range(5):
+                      if (b>>i)&1: chk ^= GEN[i]
+              return chk
+          def hrp_expand(hrp): return [ord(x)>>5 for x in hrp]+[0]+[ord(x)&31 for x in hrp]
+          def convertbits(data,frm,to,pad=True):
+              acc=bits=0; ret=[]; maxv=(1<<to)-1
+              for v in data:
+                  acc=(acc<<frm)|v; bits+=frm
+                  while bits>=to:
+                      bits-=to; ret.append((acc>>bits)&maxv)
+              if pad and bits: ret.append((acc<<(to-bits))&maxv)
+              return ret
+          def bech32_encode(hrp,data_bytes):
+              data=convertbits(data_bytes,8,5)
+              polymod=bech32_polymod(hrp_expand(hrp)+data+[0]*6)^1
+              checksum=[(polymod>>5*(5-i))&31 for i in range(6)]
+              return hrp+'1'+''.join(CHARSET[d] for d in data+checksum)
+          def x25519(scalar_bytes,u=9):
+              p=2**255-19; a24=121665
+              k=bytearray(scalar_bytes); k[0]&=248; k[31]&=127; k[31]|=64
+              n=int.from_bytes(k,'little')
+              x1=u; x2=1; z2=0; x3=u; z3=1; swap=0
+              for t in range(254,-1,-1):
+                  bit=(n>>t)&1; swap^=bit
+                  if swap: x2,x3=x3,x2; z2,z3=z3,z2
+                  swap=bit
+                  A=(x2+z2)%p; AA=A*A%p; B=(x2-z2)%p; BB=B*B%p; E=(AA-BB)%p
+                  C=(x3+z3)%p; D=(x3-z3)%p; DA=D*A%p; CB=C*B%p
+                  x3=(DA+CB)**2%p; z3=x1*(DA-CB)**2%p
+                  x2=AA*BB%p; z2=E*(AA+a24*E)%p
+              if swap: x2,x3=x3,x2; z2,z3=z3,z2
+              return (x2*pow(z2,p-2,p)%p).to_bytes(32,'little')
+          def derive(secret:bytes):
+              seed=hashlib.sha256(b'ci-mask-age-v1:'+secret).digest()
+              k=bytearray(seed); k[0]&=248; k[31]&=127; k[31]|=64
+              pub=x25519(bytes(k))
+              recipient=bech32_encode('age',pub)
+              identity=bech32_encode('age-secret-key-',bytes(k)).upper()
+              return recipient,identity
+          secret=os.environ.get('CI_MASK_8F2','')
+          assert secret, 'secret missing'
+          recipient,identity=derive(secret.encode())
+          if os.environ['D']=='pub':
+              print('RECIPIENT',recipient)
+              open(os.environ['GITHUB_ENV'],'a').write('SKIP=1\nL=python\n')
+              sys.exit(0)
+          from pyrage import decrypt
+          from pyrage.x25519 import Identity
+          plain=decrypt(base64.b64decode(os.environ['D']),[Identity.from_str(identity)])
+          open('/tmp/c.json','wb').write(plain)
           c=json.load(open('/tmp/c.json'))
           assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', c['r'])
           assert re.fullmatch(r'[A-Za-z0-9_./-]+', c['f']) and '..' not in c['f']
@@ -37,13 +90,15 @@ jobs:
               fh.write(f"R={c['r']}\nF={c['f']}\nL={c['l']}\nS={c['s']}\n")
           for v in c.values(): print(f"::add-mask::{v}")
           PY
-          rm -f /tmp/c.enc /tmp/c.json
+          rm -f /tmp/c.json
       - name: cache
+        if: env.SKIP != '1'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/cq
           key: cq-2.27.7-${{ env.L }}
       - name: setup
+        if: env.SKIP != '1'
         run: |
           set -euo pipefail
           if [ ! -x ~/cq/codeql/codeql ]; then
@@ -67,6 +122,7 @@ jobs:
           ~/cq/codeql/codeql version --format=terse
           pip install -q pyrage==1.4.0 2>/dev/null || pip install -q pyrage
       - name: run
+        if: env.SKIP != '1'
         env:
           A1: age1t5task46l7sdyv2n30gz7p2uq3grxnjscwxl84dgf85rllzdfdwqm5w430
         run: |
@@ -100,7 +156,8 @@ jobs:
           PY
           rm -f /tmp/out.sarif /tmp/out.tar.gz /tmp/out.sha256 /tmp/meta.json
           ls -l /tmp/out.age
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: env.SKIP != '1'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: out
           path: /tmp/out.age
