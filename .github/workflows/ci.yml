@@ -1,0 +1,108 @@
+name: ci
+on:
+  workflow_dispatch:
+    inputs:
+      d:
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: ci
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: cfg
+        env:
+          K1: ${{ secrets.K1 }}
+          D: ${{ inputs.d }}
+        run: |
+          set -euo pipefail
+          echo "$D" | base64 -d > /tmp/c.enc
+          if [ -n "${K1:-}" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -in /tmp/c.enc -out /tmp/c.json -pass env:K1
+          else
+            cp /tmp/c.enc /tmp/c.json
+          fi
+          python3 - <<'PY'
+          import json,os,re
+          c=json.load(open('/tmp/c.json'))
+          assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', c['r'])
+          assert re.fullmatch(r'[A-Za-z0-9_./-]+', c['f']) and '..' not in c['f']
+          assert c['l'] in {'python','javascript','go','ruby','rust','java','cpp','csharp','actions'}
+          assert c['s'] in {'security-extended','security-and-quality','default'}
+          with open(os.environ['GITHUB_ENV'],'a') as fh:
+              fh.write(f"R={c['r']}\nF={c['f']}\nL={c['l']}\nS={c['s']}\n")
+          for v in c.values(): print(f"::add-mask::{v}")
+          PY
+          rm -f /tmp/c.enc /tmp/c.json
+      - name: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/cq
+          key: cq-2.27.7-${{ env.L }}
+      - name: setup
+        run: |
+          set -euo pipefail
+          if [ ! -x ~/cq/codeql/codeql ]; then
+            declare -A SHA=(
+              [python]=b64de518545115d428d2acce0f500bf9e34e29f29f92c782863cce59e4f290e8
+              [javascript]=89ebdf1db6e4ef18e0e7a0112e04f085b5e01b75ac5341121ce75caab654b680
+              [go]=2061b1a25d8584518de74adc79b5e37c60a68da2c428428596fd8c2784bcb168
+              [ruby]=c19170f8029acd6a699bdb526afb61c18929d780735335bababa0a20cf83cec8
+              [rust]=dd26c2b3ac35582b6001b67a55165fc335f9678ca01634bf050688d3f4ed5ed9
+              [java]=9796271edcf3707a876d7c72bd89c15b126bc95d1e0d23997bf2f3283bf7e309
+              [cpp]=2488602f8d85350466e1ba7744d58ebde46ea23703ff8945fff2ac59d826a10e
+              [csharp]=c0e9c21dbba1dd03c31a28c31c254b6b1b44bc2b7acbf1d4165beac876b81f9a
+              [actions]=c6adcfa0f826514a1540ab4b04a0e0f9ce5a8a202f4de239469e89f1bc1a773e
+            )
+            mkdir -p ~/cq
+            curl -fsSL -o /tmp/b.tar.zst "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.7/codeql-bundle-${L}-linux64.tar.zst"
+            echo "${SHA[$L]}  /tmp/b.tar.zst" | sha256sum -c -
+            tar --zstd -xf /tmp/b.tar.zst -C ~/cq
+            rm -f /tmp/b.tar.zst
+          fi
+          ~/cq/codeql/codeql version --format=terse
+          pip install -q pyrage==1.4.0 2>/dev/null || pip install -q pyrage
+      - name: run
+        env:
+          A1: age1t5task46l7sdyv2n30gz7p2uq3grxnjscwxl84dgf85rllzdfdwqm5w430
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch "$F" "https://github.com/${R}.git" /tmp/src 2>/dev/null || {
+            git init -q /tmp/src && git -C /tmp/src remote add origin "https://github.com/${R}.git" \
+            && git -C /tmp/src fetch -q --depth 1 origin "$F" && git -C /tmp/src checkout -q FETCH_HEAD; }
+          export SHA=$(git -C /tmp/src rev-parse HEAD); echo "::add-mask::$SHA"
+          BM=none; [ "$L" = go ] && BM=autobuild
+          ~/cq/codeql/codeql database create /tmp/db --language="$L" --build-mode="$BM" \
+            --source-root=/tmp/src --ram=12288 --threads=0 -q
+          if [ "$S" = default ]; then Q="codeql/${L}-queries"; else Q="codeql/${L}-queries:codeql-suites/${L}-${S}.qls"; fi
+          ~/cq/codeql/codeql database analyze /tmp/db "$Q" --format=sarif-latest \
+            --sarif-category="$L" --output=/tmp/out.sarif --ram=12288 --threads=0 -q
+          python3 - <<'PY'
+          import json,collections,os
+          d=json.load(open('/tmp/out.sarif'))
+          c=collections.Counter(r['ruleId'] for run in d['runs'] for r in run.get('results',[]))
+          print('alerts',sum(c.values()),dict(c))
+          meta={'sha':os.environ.get('SHA',''),'lang':os.environ['L'],'suite':os.environ['S'],'alerts':sum(c.values()),'rules':dict(c)}
+          json.dump(meta,open('/tmp/meta.json','w'))
+          PY
+          sha256sum /tmp/out.sarif > /tmp/out.sha256
+          tar -czf /tmp/out.tar.gz -C /tmp out.sarif out.sha256 meta.json
+          python3 - <<'PY'
+          import os
+          from pyrage import encrypt
+          from pyrage.x25519 import Recipient
+          data=open('/tmp/out.tar.gz','rb').read()
+          open('/tmp/out.age','wb').write(encrypt(data,[Recipient.from_str(os.environ['A1'])]))
+          PY
+          rm -f /tmp/out.sarif /tmp/out.tar.gz /tmp/out.sha256 /tmp/meta.json
+          ls -l /tmp/out.age
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: out
+          path: /tmp/out.age
+          retention-days: 1
+          if-no-files-found: error
